@@ -2,7 +2,7 @@
   "$schema": "https://dl.viam.dev/module.schema.json",
   "module_id": "mattmacf:ftdc-sensor",
   "visibility": "public",
-  "url": "",
+  "url": "https://github.com/mattmacf98/ftdc-sensor",
   "description": "Modular sensor component: ftdc-sensor",
   "applications": null,
   "markdown_link": "README.md",
