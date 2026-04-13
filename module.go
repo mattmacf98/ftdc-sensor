@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"go.viam.com/rdk/ftdc"
@@ -30,7 +31,8 @@ func init() {
 }
 
 type Config struct {
-	FTDCDirectory *string `json:"ftdc_directory"`
+	FTDCDirectory  *string  `json:"ftdc_directory"`
+	MetricsRegexes []string `json:"metrics_regexes"`
 }
 
 // Validate ensures all parts of the config are valid and important fields exist.
@@ -53,9 +55,10 @@ type ftdcSensorFtdcSensor struct {
 
 	name resource.Name
 
-	logger        logging.Logger
-	cfg           *Config
-	ftdcDirectory string
+	logger         logging.Logger
+	cfg            *Config
+	ftdcDirectory  string
+	metricsRegexes []string
 
 	cancelCtx  context.Context
 	cancelFunc func()
@@ -83,6 +86,9 @@ func NewFtdcSensor(ctx context.Context, deps resource.Dependencies, name resourc
 	}
 	if conf.FTDCDirectory != nil {
 		service.ftdcDirectory = *conf.FTDCDirectory
+	}
+	if conf.MetricsRegexes != nil {
+		service.metricsRegexes = conf.MetricsRegexes
 	}
 
 	if service.ftdcDirectory == "" {
@@ -152,108 +158,18 @@ func getReading(datum ftdc.FlatDatum, metricName string) ftdc.Reading {
 	return ftdc.Reading{}
 }
 
-func replaceExplicit(
-	inp []ftdc.FlatDatum, numeratorStr, denominatorStr, computedField string, windowSecs int, logger logging.Logger,
-) {
-	matchingNums := []string{}
-	matchingDens := []string{}
-	for _, reading := range inp[0].Readings {
-		if strings.HasSuffix(reading.MetricName, numeratorStr) {
-			matchingNums = append(matchingNums, reading.MetricName)
-		}
-
-		if strings.HasSuffix(reading.MetricName, denominatorStr) {
-			matchingDens = append(matchingDens, reading.MetricName)
-		}
-	}
-
-	if len(matchingNums) != len(matchingDens) {
-		logger.Warnf("Unmatched explicit numerators/denominators. Num: %v Den: %v Matched Nums: %v Matched Dens: %v",
-			numeratorStr, denominatorStr, matchingNums, matchingDens)
-		return
-	}
-
-	for idx, fqNumerator := range matchingNums {
-		fqDenominator := matchingDens[idx]
-
-		// `metricIdentifier` is expected to be of the form `rdk.foo_module.`. Leave the trailing
-		// dot as we would be about to re-add it.
-		metricIdentifier := strings.TrimSuffix(fqNumerator, numeratorStr)
-		// E.g: `rdk.foo_module.User CPU%'.
-		graphName := fmt.Sprint(metricIdentifier, computedField)
-
-		logger.Debugf("Zipping. FQNumerator: %v FQDenominator: %v GraphName: %v",
-			fqNumerator, fqDenominator, graphName)
-
-		numerators := make([]float32, len(inp))
-		denominators := make([]float32, len(inp))
-		for idx, datum := range inp {
-			numerators[idx] = getReading(datum, fqNumerator).Value
-			denominators[idx] = getReading(datum, fqDenominator).Value
-		}
-
-		for idx, nowNumerator := range numerators {
-			if idx-windowSecs < 0 {
-				inp[idx].Readings = append(inp[idx].Readings,
-					ftdc.Reading{MetricName: graphName, Value: 0.0})
-				continue
-			}
-
-			numerator := nowNumerator - numerators[idx-windowSecs]
-			denominator := denominators[idx] - denominators[idx-windowSecs]
-			inp[idx].Readings = append(inp[idx].Readings,
-				ftdc.Reading{MetricName: graphName, Value: numerator / denominator})
-		}
-	}
-}
-
-func replaceImplicit(
-	inp []ftdc.FlatDatum, numeratorStr, computedField string, windowSecs int, logger logging.Logger,
-) {
-	matchingNums := []string{}
-	for _, reading := range inp[0].Readings {
-		if strings.HasSuffix(reading.MetricName, numeratorStr) {
-			matchingNums = append(matchingNums, reading.MetricName)
-		}
-	}
-
-	for _, fqNumerator := range matchingNums {
-		// `metricIdentifier` is expected to be of the form `rdk.foo_module.`. Leave the trailing
-		// dot as we would be about to re-add it.
-		metricIdentifier := strings.TrimSuffix(fqNumerator, numeratorStr)
-		// E.g: `rdk.foo_module.User CPU%'.
-		graphName := fmt.Sprint(metricIdentifier, computedField)
-		logger.Debugf("Zipping. FQNumerator: %v GraphName: %v",
-			fqNumerator, graphName)
-
-		numerators := make([]float64, len(inp))
-		denominators := make([]float64, len(inp))
-		for idx, datum := range inp {
-			numerators[idx] = float64(getReading(datum, fqNumerator).Value)
-			denominators[idx] = float64(datum.Time)
-		}
-
-		logger.Infof("Metric: %v Numerators: %v", graphName, numerators)
-		logger.Infof("Metric: %v Denominators: %v", graphName, denominators)
-		for idx, nowNumerator := range numerators {
-			if idx-windowSecs < 0 {
-				inp[idx].Readings = append(inp[idx].Readings,
-					ftdc.Reading{MetricName: graphName, Value: 0.0})
-				continue
-			}
-
-			numerator := nowNumerator - numerators[idx-windowSecs]
-			// Nanos -> Seconds
-			denominator := (denominators[idx] - denominators[idx-windowSecs]) / 1e9
-			logger.Infof("Graph: %v Num: %v Den: %v", graphName, numerator, denominator)
-			inp[idx].Readings = append(inp[idx].Readings,
-				ftdc.Reading{MetricName: graphName, Value: float32(numerator / denominator)})
-		}
-	}
-}
-
 func (s *ftdcSensorFtdcSensor) Name() resource.Name {
 	return s.name
+}
+
+// TODO: optimize so we first get just the metrics we are interested in and create a map for quick lookups
+func (s *ftdcSensorFtdcSensor) doesMetricMatchRegex(metricName string) bool {
+	for _, regex := range s.metricsRegexes {
+		if match, err := regexp.MatchString(regex, metricName); err == nil && match {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *ftdcSensorFtdcSensor) Readings(ctx context.Context, extra map[string]interface{}) (map[string]interface{}, error) {
@@ -264,15 +180,41 @@ func (s *ftdcSensorFtdcSensor) Readings(ctx context.Context, extra map[string]in
 	_ = lastTimestampNanos
 
 	mostRecentDatum := allDatums[len(allDatums)-1]
-	readings := make(map[string]interface{})
+	readings := NewTrie()
 	for _, reading := range mostRecentDatum.Readings {
-		readings[reading.MetricName] = reading.Value
+		if !s.doesMetricMatchRegex(reading.MetricName) {
+			continue
+		}
+		// TODO: mql for data dashboarddid not like colons and dots in metric name, it would be nicer to fix on the UI side asp instead of handling here.
+		cleanedMetricName := strings.ReplaceAll(reading.MetricName, ":", ".")
+		parts := strings.Split(cleanedMetricName, ".")
+		readings.Insert(parts, reading.Value)
 	}
 
-	return readings, nil
+	return readings.ToJson(), nil
+}
+
+func (s *ftdcSensorFtdcSensor) getMetricNames() []string {
+	allDatums, lastTimestampNanos, err := s.getDatums()
+	if err != nil {
+		return nil
+	}
+	_ = lastTimestampNanos
+
+	mostRecentDatum := allDatums[len(allDatums)-1]
+	metricNames := []string{}
+	for _, reading := range mostRecentDatum.Readings {
+		metricNames = append(metricNames, reading.MetricName)
+	}
+	return metricNames
 }
 
 func (s *ftdcSensorFtdcSensor) DoCommand(ctx context.Context, cmd map[string]interface{}) (map[string]interface{}, error) {
+	if cmd["command"] == "get_metric_names" {
+		return map[string]interface{}{
+			"metric_names": s.getMetricNames(),
+		}, nil
+	}
 	return nil, fmt.Errorf("not implemented")
 }
 
